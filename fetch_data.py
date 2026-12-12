@@ -27,11 +27,13 @@ Uso:
 
 import argparse
 import json
+import os
 import re
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 try:
@@ -51,6 +53,13 @@ VPD = "GE"  # portal general — obligatorio en la mayoría de llamadas
 DATA_DIR = Path(__file__).parent / "data"
 OUT_FILE = DATA_DIR / "convocatorias.json"
 RAW_FILE = DATA_DIR / "raw_sample.json"
+SOLAPE_INDICE = timedelta(days=7)
+VENTANA_INDICE = timedelta(days=366)
+MAX_REVALIDACIONES = 500
+
+
+class CapturaIncompleta(RuntimeError):
+    """Impide sustituir el último catálogo sano por una captura sin verificar."""
 
 HEADERS = {
     "Accept": "application/json",
@@ -287,23 +296,24 @@ def normaliza(detalle):
     }
 
 
-def colapsa_grupos(registros):
+def colapsa_grupos(registros, representantes=None):
     """Colapsa las líneas de una misma convocatoria (mismo 'grupo') en una representante.
 
-    Representante = la de mayor importe del grupo; se anota cuántas líneas más quedaron
-    bajo `_extra` (el frontend muestra "+N líneas más de esta convocatoria"). Así el JSON
-    diario ya viene sin las repeticiones que inundaban el listado.
+    Conserva el representante anterior del grupo si sigue cumpliendo los filtros;
+    para grupos nuevos elige la línea de mayor importe. `_extra` cuenta las demás líneas.
     """
+    representantes = representantes or {}
     grupos = {}
     for r in registros:
         k = r.get("grupo") or ("c" + str(r.get("codigo_bdns")))
         grupos.setdefault(k, []).append(r)
     salida = []
-    for miembros in grupos.values():
+    for grupo, miembros in grupos.items():
         if len(miembros) == 1:
             salida.append(miembros[0])
             continue
-        rep = dict(max(miembros, key=lambda r: r.get("importe") or 0))
+        anterior = next((r for r in miembros if r["codigo_bdns"] == representantes.get(grupo)), None)
+        rep = dict(anterior or max(miembros, key=lambda r: r.get("importe") or 0))
         rep["_extra"] = len(miembros) - 1
         salida.append(rep)
     return salida
@@ -353,6 +363,101 @@ def fetch_detalle(base, num, reintentos=4):
     return None
 
 
+def fecha_iso(valor):
+    if not isinstance(valor, str):
+        return None
+    try:
+        return date.fromisoformat(valor[:10])
+    except ValueError:
+        return None
+
+
+def leer_captura_previa(path, hoy):
+    try:
+        anterior = json.loads(path.read_text(encoding="utf-8"))
+        corte = fecha_iso(anterior["generado"])
+        filas = anterior["convocatorias"]
+        ids = [r["codigo_bdns"] for r in filas]
+        if (not corte or corte > hoy or not filas or not isinstance(filas, list)
+                or anterior["total"] != len(filas)
+                or len(set(ids)) != len(ids)
+                or not all(isinstance(k, str) and k.isascii() and k.isdecimal() for k in ids)):
+            raise ValueError("fecha, recuento o códigos no válidos")
+    except (OSError, ValueError, TypeError, KeyError) as e:
+        raise CapturaIncompleta(f"No se pudo validar el catálogo previo ({e}).") from e
+    return corte, filas
+
+
+def pagina_diaria(payload, page, page_size):
+    """No interpretes una respuesta vacía, repetida o incompleta como fin del índice."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("content"), list):
+        raise CapturaIncompleta(f"Respuesta sin lista del índice en la página {page}.")
+    filas = payload["content"]
+    ultimo, total = payload.get("last"), payload.get("totalElements")
+    if (payload.get("number") != page or payload.get("size") != page_size
+            or payload.get("numberOfElements") != len(filas) or len(filas) > page_size
+            or type(ultimo) is not bool or type(total) is not int
+            or total < 0 or len(filas) != min(page_size, max(0, total - page * page_size))
+            or ultimo != ((page + 1) * page_size >= total)):
+        raise CapturaIncompleta(f"Metadatos inconsistentes del índice en la página {page}.")
+    pares = []
+    for fila in filas:
+        if not isinstance(fila, dict):
+            raise CapturaIncompleta(f"Registro inválido en la página {page}.")
+        n = str(primero(fila, "numeroConvocatoria", "codigoBDNS", default=""))
+        registrada = fecha_iso(fila.get("fechaRecepcion"))
+        if not n.isascii() or not n.isdecimal() or not registrada:
+            raise CapturaIncompleta(f"Registro sin código o fecha válida en la página {page}.")
+        pares.append((n, registrada))
+    return pares, ultimo
+
+
+def candidata_previa(r, hoy):
+    # Sin fecha de cierre válida no se descarta la ficha sin consultar la BDNS.
+    fin = fecha_iso(r.get("fecha_fin"))
+    return fin is None or fin >= hoy
+
+
+def recuperar_codigos(filas, numeros, hoy):
+    vistos = set(numeros)
+    faltantes = [r["codigo_bdns"] for r in filas
+                 if r["codigo_bdns"] not in vistos and candidata_previa(r, hoy)]
+    if len(faltantes) > MAX_REVALIDACIONES:
+        raise CapturaIncompleta(f"{len(faltantes)} fichas previas requieren revisión: "
+                                 "se supera el máximo seguro de consultas adicionales.")
+    return faltantes
+
+
+def detalle_diario(codigo, det, *, era_candidata=False):
+    if not isinstance(det, dict) or str(det.get("codigoBDNS") or det.get("numeroConvocatoria") or "") != codigo:
+        raise CapturaIncompleta(f"Detalle ausente o de otra convocatoria: BDNS {codigo}.")
+    if not det.get("descripcion") and not det.get("tituloConvocatoria"):
+        raise CapturaIncompleta(f"Detalle sin título: BDNS {codigo}.")
+    if era_candidata and (not isinstance(det.get("tipoConvocatoria"), str)
+                          or not det["tipoConvocatoria"].strip()
+                          or not isinstance(det.get("tiposBeneficiarios"), list)):
+        raise CapturaIncompleta(f"Detalle sin clasificación completa: BDNS {codigo}.")
+    return normaliza(det)
+
+
+def plazo_conocido(r, hoy):
+    inicio = fecha_iso(r.get("fecha_inicio"))
+    return bool(fecha_iso(r.get("fecha_fin")) or (inicio and inicio > hoy) or type(r.get("abierta")) is bool)
+
+
+def guardar_atomico(path, salida):
+    temporal = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:
+            temporal = Path(f.name)
+            json.dump(salida, f, ensure_ascii=False, indent=2)
+        os.chmod(temporal, 0o644)
+        os.replace(temporal, path)
+    finally:
+        if temporal is not None:
+            temporal.unlink(missing_ok=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Descarga convocatorias BDNS → data/convocatorias.json")
     ap.add_argument("--paginas", type=int, default=3, help="Páginas del índice a recorrer")
@@ -368,11 +473,27 @@ def main():
                          "sin actividad económica (por defecto se excluyen: directorio para autónomos/pymes)")
     ap.add_argument("--sin-colapsar", action="store_true",
                     help="NO colapsar las líneas de una misma convocatoria (por defecto se colapsan)")
+    ap.add_argument("--conservar-vigentes", action="store_true",
+                    help="Actualización diaria segura, con solape y revalidación por código BDNS")
     args = ap.parse_args()
+    diario = args.conservar_vigentes
+    hoy = date.today()
+    filas_previas = []
+    ids_previos = set()
+    if diario:
+        if args.desde or args.descripcion or args.solo_abiertas or args.incluir_no_solicitables or args.sin_colapsar:
+            ap.error("--conservar-vigentes no admite actualizar solo una parte del catálogo.")
+        if min(args.paginas, args.page_size, args.workers) < 1:
+            ap.error("Páginas, tamaño y trabajadores deben ser positivos.")
+        corte_previo, filas_previas = leer_captura_previa(OUT_FILE, hoy)
+        ids_previos = {r["codigo_bdns"] for r in filas_previas if candidata_previa(r, hoy)}
+        solape_desde = corte_previo - SOLAPE_INDICE
 
     DATA_DIR.mkdir(exist_ok=True)
     # La API espera fechaDesde en formato DD/MM/YYYY (verificado).
-    if args.desde:
+    if diario:
+        fecha_desde = min(hoy - VENTANA_INDICE, solape_desde).strftime("%d/%m/%Y")
+    elif args.desde:
         try:
             fecha_desde = datetime.strptime(args.desde, "%Y-%m-%d").strftime("%d/%m/%Y")
         except ValueError:
@@ -395,6 +516,9 @@ def main():
 
     # ---- Fase 1: índice (las más recientes primero) ----
     numeros, raw_guardado = [], False
+    fechas_indice = []
+    indice_terminado = False
+    indice_total = None
     for page in range(args.paginas):
         params = {"vpd": VPD, "page": page, "pageSize": args.page_size, "fechaDesde": fecha_desde}
         if args.descripcion:
@@ -402,8 +526,22 @@ def main():
         try:
             payload = get_json(base_ok, EP_BUSQUEDA, params)
         except Exception as e:
+            if diario:
+                raise CapturaIncompleta(f"No se pudo recuperar el índice (página {page}).") from e
             print(f"[!] Error en índice página {page}: {e}")
             break
+        if diario:
+            pares, indice_terminado = pagina_diaria(payload, page, args.page_size)
+            if indice_total is not None and indice_total != payload["totalElements"]:
+                raise CapturaIncompleta("El índice cambió durante la lectura; conviene repetir la captura.")
+            indice_total = payload["totalElements"]
+            numeros.extend(n for n, _ in pares)
+            fechas_indice.extend(f for _, f in pares)
+            print(f"[ok] Índice página {page}: {len(pares)} (acumulado {len(numeros)})")
+            if indice_terminado:
+                break
+            time.sleep(0.3)
+            continue
         if not raw_guardado:
             RAW_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2)[:200000],
                                 encoding="utf-8")
@@ -419,6 +557,16 @@ def main():
                 numeros.append(str(n))
         print(f"[ok] Índice página {page}: {len(lista)} (acumulado {len(numeros)})")
         time.sleep(0.3)
+
+    if diario:
+        if len(set(numeros)) != len(numeros):
+            raise CapturaIncompleta("El índice repitió registros entre páginas; su lectura no es fiable.")
+        if not indice_terminado and (not fechas_indice or fechas_indice[-1] >= solape_desde
+                                     or any(a < b for a, b in zip(fechas_indice, fechas_indice[1:]))):
+            raise CapturaIncompleta("Se alcanzó el límite de páginas sin cubrir el solape requerido.")
+        anteriores = recuperar_codigos(filas_previas, numeros, hoy)
+        numeros.extend(anteriores)
+        print(f"[i] Fichas previas fuera del índice que se revalidarán: {len(anteriores)}")
 
     # Deduplicar conservando orden (más recientes primero).
     vistos, orden = set(), []
@@ -436,7 +584,15 @@ def main():
         for fut in as_completed(futuros):
             hecho += 1
             det = fut.result()
-            if det:
+            if diario:
+                try:
+                    codigo = futuros[fut]
+                    registros.append(detalle_diario(codigo, det, era_candidata=codigo in ids_previos))
+                except CapturaIncompleta:
+                    for pendiente in futuros:
+                        pendiente.cancel()
+                    raise
+            elif det:
                 registros.append(normaliza(det))
             if hecho % 50 == 0 or hecho == len(orden):
                 print(f"    detalle {hecho}/{len(orden)}")
@@ -444,6 +600,13 @@ def main():
     # Reordenar por código BDNS desc (proxy de "más reciente").
     registros.sort(key=lambda r: int(r["codigo_bdns"]) if r["codigo_bdns"].isdigit() else 0,
                    reverse=True)
+
+    if diario:
+        plazos_previos = {r["codigo_bdns"] for r in filas_previas
+                          if candidata_previa(r, hoy) and plazo_conocido(r, hoy)}
+        for r in registros:
+            if r["codigo_bdns"] in plazos_previos and not plazo_conocido(r, hoy):
+                raise CapturaIncompleta(f"Plazo sin confirmar para BDNS {r['codigo_bdns']}.")
 
     # Filtrar a lo realmente solicitable por autónomos/pymes (por defecto):
     # concurrencia competitiva (no nominativa) Y beneficiario con actividad económica.
@@ -472,7 +635,8 @@ def main():
     # Colapsar líneas de una misma convocatoria (por defecto) para que no inunden el listado.
     if not args.sin_colapsar:
         antes = len(registros)
-        registros = colapsa_grupos(registros)
+        representantes = {r["grupo"]: r["codigo_bdns"] for r in filas_previas if r.get("grupo")}
+        registros = colapsa_grupos(registros, representantes)
         registros.sort(key=lambda r: int(r["codigo_bdns"]) if str(r.get("codigo_bdns", "")).isdigit() else 0,
                        reverse=True)
         print(f"[i] Colapsadas líneas de una misma convocatoria: {antes} → {len(registros)}")
@@ -483,11 +647,16 @@ def main():
         "total": len(registros),
         "convocatorias": registros,
     }
-    OUT_FILE.write_text(json.dumps(salida, ensure_ascii=False, indent=2), encoding="utf-8")
+    if diario and not registros:
+        raise CapturaIncompleta("La actualización dejaría vacío el catálogo.")
+    guardar_atomico(OUT_FILE, salida)
     print(f"\n✅ {len(registros)} convocatorias → {OUT_FILE}")
     if not registros:
         print("⚠️  Vacío. Revisa data/raw_sample.json y ajusta normaliza().")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except CapturaIncompleta as e:
+        sys.exit(f"[!] {e} Se conserva el último catálogo.")

@@ -7,6 +7,7 @@ permissions:
   contents: write
 jobs:
   fetch:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,7 +19,8 @@ jobs:
       # concurrencia: --workers 2 con reintentos es lo fiable. Por defecto el script
       # se queda solo con lo SOLICITABLE (concurrencia competitiva + actividad económica),
       # que es ~5% del feed; por eso recorremos muchas páginas del índice. ~6000 detalles ≈ 11 min.
-      - run: python fetch_data.py --paginas 30 --page-size 200 --workers 2
+      - run: python -m unittest discover -s tests -v
+      - run: python fetch_data.py --paginas 30 --page-size 200 --workers 2 --conservar-vigentes
       # Genera las páginas de categoría SEO a partir del JSON ya escrito (no toca el fetch).
       - run: python build_pages.py
       - name: Commit data
@@ -32,7 +34,6 @@ jobs:
             exit 0
           fi
           git commit -m "data: actualización diaria $(date +%F)"
-          # Recoger lo que haya cambiado en main mientras corría el fetch (~10 min),
-          # reaplicando nuestro commit encima. Evita el rechazo del push.
-          git pull --rebase origin main
-          git push
+          # No publicar una captura calculada sobre una versión anterior.
+          # Si main avanzó durante la consulta, el push falla sin tocar la web.
+          git push origin HEAD:main

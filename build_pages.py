@@ -1030,6 +1030,34 @@ def render_ficha(c):
     return url, slug
 
 
+def archiva_ficha(slug, codigo, nueva_url=None):
+    """Mantén utilizable el enlace guardado sin anunciar un plazo ya no verificado."""
+    url_bdns = f"https://www.infosubvenciones.es/bdnstrans/GE/es/convocatorias/{codigo}"
+    detalle = (
+        f'<p>La ficha se ha movido. <a href="{esc(nueva_url)}">Ver la ficha actualizada</a>.</p>'
+        if nueva_url else
+        "<p>Esta ficha ya no figura en el listado actual. Consulta el estado y las bases en la BDNS.</p>"
+    )
+    doc = f"""<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,follow">
+  <title>Convocatoria BDNS {codigo} | Ayudas Abiertas</title>
+  <style>body{{margin:0;background:#f3efe4;color:#10221b;font:1rem/1.6 system-ui,sans-serif}}main{{max-width:38rem;padding:3rem 1.5rem;margin:auto}}a{{color:inherit}}</style>
+</head>
+<body><main>
+  <p>Ayudas Abiertas · Archivo</p>
+  <h1>Convocatoria BDNS {codigo}</h1>
+  {detalle}
+  <p><a href="{url_bdns}">Consultar ficha oficial</a> · <a href="/">Volver al directorio</a></p>
+</main></body>
+</html>
+"""
+    write(AYUDAS_DIR / slug / "index.html", doc)
+
+
 def escribe_sitemap(urls):
     hoy = __import__("datetime").date.today().isoformat()
     cuerpo = "\n".join(
@@ -1138,25 +1166,36 @@ def main():
     for sec, cs in sorted(sectores_nac.items()):
         urls.append(render_sector_nacional(sec, cs, generados))
 
-    # Fichas individuales por convocatoria del foco (LOS TRES estados), en /ayudas/.
-    # Regenera desde cero: solo se conservan fichas de convocatorias que siguen en el feed.
-    # Las CERRADAS se generan (evita el 404 de enlaces/emails antiguos) pero con noindex
-    # —dentro de render_ficha— y NO entran en el sitemap. Abiertas y próximas sí.
+    # Las fichas cerradas no indexan. Si una ficha sale del catálogo o cambia de título,
+    # conserva su ruta anterior como archivo sin fecha ni estado desactualizados.
+    antiguas = {}
     if AYUDAS_DIR.exists():
+        for carpeta in AYUDAS_DIR.iterdir():
+            m = re.fullmatch(r"(?:[a-z0-9-]+-)?([0-9]+)", carpeta.name)
+            if m and not carpeta.is_symlink() and (carpeta / "index.html").is_file():
+                antiguas[carpeta.name] = m[1]
         shutil.rmtree(AYUDAS_DIR)
     fichas = sorted(convs, key=lambda c: c.get("importe") or 0, reverse=True)
     slugs_vistos = set()
     n_fichas = n_sitemap = 0
+    actuales = {}
     for c in fichas:
         slug = slug_ficha(c)
         if slug in slugs_vistos:        # unicidad garantizada por codigo_bdns; guard extra
             continue
         slugs_vistos.add(slug)
         ficha_url, _ = render_ficha(c)
+        actuales[str(c.get("codigo_bdns"))] = ficha_url
         n_fichas += 1
         if estado_convocatoria(c) in ("abierta", "proxima"):
             urls.append(ficha_url)      # solo abiertas/próximas entran en el sitemap (cerradas = noindex)
             n_sitemap += 1
+
+    archivadas = 0
+    for slug, codigo in sorted(antiguas.items()):
+        if slug not in slugs_vistos:
+            archiva_ficha(slug, codigo, actuales.get(codigo))
+            archivadas += 1
 
     robots_existia = ROBOTS.exists()
     escribe_sitemap(urls)
@@ -1167,6 +1206,7 @@ def main():
     print(f"[ok] {len(comunidades)} páginas madre de comunidad")
     print(f"[ok] {len(sectores_nac)} páginas de sector nacional")
     print(f"[ok] {n_fichas} fichas en /ayudas/ ({n_sitemap} indexables, {n_fichas - n_sitemap} cerradas noindex)")
+    print(f"[ok] {archivadas} enlaces antiguos conservados como archivo noindex")
     print(f"[ok] sitemap.xml con {len(urls)} URLs")
     print(f"[ok] robots.txt {'ya existía' if robots_existia else 'creado'}")
 
