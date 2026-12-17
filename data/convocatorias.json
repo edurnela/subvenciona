@@ -1,8 +1,28 @@
 {
-  "generado": "2026-12-16T16:00:24",
+  "generado": "2026-12-17T11:38:41",
   "fuente": "BDNS — Base de Datos Nacional de Subvenciones (IGAE, Ministerio de Hacienda)",
-  "total": 303,
+  "total": 304,
   "convocatorias": [
+    {
+      "id": 1150837,
+      "codigo_bdns": "949276",
+      "titulo": "Convocatoria Pyme Global 2027 Visita feria Fruit Logistica Berlín (Alemania) para empresas de la demarcación de Almería",
+      "organo": "Cámara de Comercio de Almería",
+      "nivel_admin": "Otros",
+      "region": "Andalucía",
+      "importe": 8107.2,
+      "fecha_inicio": "2026-12-16",
+      "fecha_fin": "2027-01-08",
+      "abierta": false,
+      "sector": "Otras actuaciones de carácter económico",
+      "beneficiarios": "Pyme y Personas Físicas Que Desarrollan Actividad Económica",
+      "tipo_convocatoria": "Concurrencia competitiva - canónica",
+      "competitiva": true,
+      "para_empresas": true,
+      "grupo": "camara de comercio de almeria|convocatoria pyme global 2027 visita feria fruit logist|2027-01-08",
+      "url_oficial": "https://www.infosubvenciones.es/bdnstrans/GE/es/convocatoria/949276",
+      "bases_url": "https://camaradealmeria.com/categorias-de-la-camara/internacional/"
+    },
     {
       "id": 1150831,
       "codigo_bdns": "949270",
